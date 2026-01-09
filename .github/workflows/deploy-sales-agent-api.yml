@@ -1,0 +1,68 @@
+name: Deploy sales-agent-api to Cloud Run
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "**"
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud (WIF)
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT_EMAIL }}
+
+      - name: Set up gcloud
+        uses: google-github-actions/setup-gcloud@v2
+        with:
+          project_id: ${{ secrets.GCP_PROJECT_ID }}
+
+      - name: Configure Docker auth for Artifact Registry
+        run: gcloud auth configure-docker ${{ secrets.GCP_ARTIFACT_REGISTRY_HOST }} --quiet
+
+      - name: Build and push image
+        run: |
+          IMAGE="${{ secrets.GCP_ARTIFACT_REGISTRY_HOST }}/${{ secrets.GCP_PROJECT_ID }}/${{ secrets.GCP_ARTIFACT_REPO }}/${{ secrets.CLOUD_RUN_SERVICE_NAME }}:${{ github.sha }}"
+          docker build -t "$IMAGE" .
+          docker push "$IMAGE"
+          echo "IMAGE=$IMAGE" >> $GITHUB_ENV
+
+      - name: Deploy to Cloud Run
+        run: |
+          gcloud run deploy "${{ secrets.CLOUD_RUN_SERVICE_NAME }}" \
+            --image "$IMAGE" \
+            --region "${{ secrets.GCP_REGION }}" \
+            --platform managed \
+            --allow-unauthenticated \
+            --set-env-vars "CORS_ORIGINS=${{ secrets.CORS_ORIGINS }}" \
+            --set-env-vars "DEPLOYED_AGENT_STREAM_URL=${{ secrets.DEPLOYED_AGENT_STREAM_URL }}" \
+            --set-env-vars "UPSTREAM_AUTH_MODE=idtoken" \
+            --set-env-vars "UPSTREAM_ID_TOKEN_AUDIENCE=${{ secrets.UPSTREAM_ID_TOKEN_AUDIENCE }}" \
+            --set-env-vars "RATE_LIMIT_ENABLED=true" \
+            --set-env-vars "RATE_LIMIT_REQUESTS=60" \
+            --set-env-vars "RATE_LIMIT_WINDOW_SECONDS=60" \
+            --set-env-vars "RATE_LIMIT_TRUST_X_FORWARDED_FOR=true" \
+            --set-env-vars "MAX_BODY_BYTES=64000" \
+            --set-env-vars "GOOGLE_CLOUD_PROJECT=${{ secrets.GCP_PROJECT_ID }}" \
+            --set-env-vars "GOOGLE_CLOUD_LOCATION=${{ secrets.GCP_REGION }}" \
+            --set-env-vars "GOOGLE_GENAI_USE_VERTEXAI=TRUE" \
+            --set-env-vars "VERTEX_PROJECT_ID=${{ secrets.GCP_PROJECT_ID }}" \
+            --set-env-vars "VERTEX_LOCATION=${{ secrets.GCP_REGION }}"
+
+      - name: Show service URL
+        run: |
+          gcloud run services describe "${{ secrets.CLOUD_RUN_SERVICE_NAME }}" \
+            --region "${{ secrets.GCP_REGION }}" \
+            --format='value(status.url)'
