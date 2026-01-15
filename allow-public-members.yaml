@@ -1,0 +1,4 @@
+name: projects/soulpoint-website/policies/iam.allowedPolicyMemberDomains
+spec:
+  rules:
+  - allowAll: true
