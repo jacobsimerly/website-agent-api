@@ -11,7 +11,11 @@ import json
 
 from app.core.config import Settings, get_settings
 from app.core.upstream_auth import get_google_access_token, get_google_id_token
-from app.schemas.agent import AgentStreamRequest
+from app.schemas.agent import (
+    AgentSessionCreateRequest,
+    AgentSessionCreateResponse,
+    AgentStreamRequest,
+)
 
 router = APIRouter(prefix="/agent", tags=["agent"])
 
@@ -45,29 +49,72 @@ def _extract_vertex_text(payload: object) -> str:
 
 
 def _build_upstream_payload(settings: Settings, body: AgentStreamRequest) -> dict:
-    """Map our public request shape into what the upstream expects."""
-
     upstream_url = (settings.deployed_agent_stream_url or "").lower()
 
-    # Vertex AI Agent Engine (Reasoning Engine) streamQuery expects: { "input": <Struct> }
     if "aiplatform.googleapis.com" in upstream_url and ":streamquery" in upstream_url:
-        # Deployed ADK Reasoning Engine exposes a callable with keyword-only params.
-        # Vertex passes `input` fields as kwargs, so the field names must match.
-        # From Vertex logs: AdkApp.stream_query() requires: message, user_id.
         input_obj: dict = {
             "message": body.message,
-            # Vertex session state is commonly keyed off a single identifier.
-            # Prefer session_id when present so multiple messages share a conversation.
-            "user_id": body.session_id or body.user_id or "anonymous",
+            "user_id": body.user_id or "anonymous",
         }
-        # Optional passthrough (only if your deployed callable accepts it).
-        # Keep under a nested key to reduce collision risk.
+        if body.session_id:
+            input_obj["session_id"] = body.session_id
         if body.metadata:
             input_obj["metadata"] = body.metadata
-        return {"input": input_obj}
 
-    # Default passthrough for Cloud Run-like upstreams that already accept our schema.
+        return {
+            "classMethod": "async_stream_query",
+            "input": input_obj,
+        }
+
     return body.model_dump(exclude_none=True)
+
+def _vertex_sessions_create_url(stream_query_url: str) -> str:
+    """Build the Vertex Agent Engine 'create session' URL from a :streamQuery URL."""
+
+    parsed = urlparse(stream_query_url)
+    if not parsed.scheme or not parsed.netloc:
+        raise ValueError("Invalid upstream URL")
+
+    # Example path:
+    # /v1/projects/.../locations/.../reasoningEngines/<id>:streamQuery
+    path = parsed.path or ""
+    # Normalize case-insensitive match for ':streamQuery'
+    lower_path = path.lower()
+    marker = ":streamquery"
+    if marker not in lower_path:
+        raise ValueError("Upstream URL does not look like a Vertex :streamQuery endpoint")
+
+    base_path = path[: lower_path.index(marker)]
+    return f"{parsed.scheme}://{parsed.netloc}{base_path}/sessions"
+
+
+def _vertex_operation_url(stream_query_url: str, operation_name: str) -> str:
+    """Build the Vertex operations GET URL from an operation name."""
+
+    parsed = urlparse(stream_query_url)
+    if not parsed.scheme or not parsed.netloc:
+        raise ValueError("Invalid upstream URL")
+
+    if operation_name.startswith("http://") or operation_name.startswith("https://"):
+        return operation_name
+
+    op = operation_name.lstrip("/")
+    if op.startswith("v1/"):
+        path = "/" + op
+    elif op.startswith("projects/"):
+        path = "/v1/" + op
+    else:
+        # Best effort: treat as already a path
+        path = "/" + op
+
+    return f"{parsed.scheme}://{parsed.netloc}{path}"
+
+
+async def _headers_json(settings: Settings, request: Request) -> Dict[str, str]:
+    # Start from the same auth/correlation logic as streaming.
+    headers = await _headers(settings, request)
+    headers["Accept"] = "application/json"
+    return headers
 
 async def _headers(settings: Settings, request: Request) -> Dict[str, str]:
     headers: Dict[str, str] = {
@@ -377,3 +424,130 @@ async def stream_agent(
             "X-Accel-Buffering": "no",
         },
     )
+
+
+@router.post("/session", response_model=AgentSessionCreateResponse)
+async def create_session(
+    body: AgentSessionCreateRequest,
+    request: Request,
+    settings: Settings = Depends(get_settings),
+):
+    """Create a Vertex Agent Engine session and return its session id.
+
+    This is intended to be called *before* the first chat message, and the returned
+    `session_id` should be sent on subsequent `/agent/stream` requests.
+    """
+
+    if not settings.deployed_agent_stream_url:
+        raise HTTPException(status_code=500, detail="DEPLOYED_AGENT_STREAM_URL is not configured")
+
+    upstream_url = settings.deployed_agent_stream_url
+    if "aiplatform.googleapis.com" not in upstream_url.lower() or ":streamquery" not in upstream_url.lower():
+        raise HTTPException(
+            status_code=400,
+            detail="Session creation is only supported when DEPLOYED_AGENT_STREAM_URL points to a Vertex :streamQuery endpoint",
+        )
+
+    user_id = (body.user_id or "").strip() or "anonymous"
+
+    try:
+        create_url = _vertex_sessions_create_url(upstream_url)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    timeout = httpx.Timeout(connect=10.0, read=30.0, write=30.0, pool=30.0)
+
+    async with httpx.AsyncClient(timeout=timeout) as client:
+        resp = await client.post(
+            create_url,
+            json={"userId": user_id},
+            headers=await _headers_json(settings, request),
+        )
+
+        if resp.status_code >= 400:
+            msg = resp.text
+            logger.error(
+                "vertex session create failed: status=%s body=%s",
+                resp.status_code,
+                (msg[:2000] + "…") if len(msg) > 2000 else msg,
+            )
+            raise HTTPException(
+                status_code=502,
+                detail=f"Failed to create session upstream ({resp.status_code}): {msg}",
+            )
+
+        op = resp.json() if resp.content else {}
+        operation_name = op.get("name") if isinstance(op, dict) else None
+
+        async def try_extract_session(operation_payload: object) -> Optional[AgentSessionCreateResponse]:
+            if not isinstance(operation_payload, dict):
+                return None
+            response_obj = operation_payload.get("response")
+            if not isinstance(response_obj, dict):
+                return None
+            session_name = response_obj.get("name")
+            if not isinstance(session_name, str) or not session_name:
+                return None
+            session_id = session_name.split("/")[-1]
+            if not session_id:
+                return None
+            return AgentSessionCreateResponse(
+                session_id=session_id,
+                session_name=session_name,
+                operation_name=operation_payload.get("name") if isinstance(operation_payload.get("name"), str) else None,
+            )
+
+        # Fast path: operation already done
+        if isinstance(op, dict) and op.get("done") is True:
+            extracted = await try_extract_session(op)
+            if extracted:
+                return extracted
+
+        if not operation_name:
+            raise HTTPException(
+                status_code=502,
+                detail="Upstream did not return an operation name for session creation",
+            )
+
+        # Poll the operation until done (sessions usually create quickly)
+        try:
+            op_url = _vertex_operation_url(upstream_url, operation_name)
+        except ValueError as e:
+            raise HTTPException(status_code=502, detail=str(e))
+
+        deadline_s = 12.0
+        sleep_s = 0.25
+        elapsed = 0.0
+
+        while elapsed < deadline_s:
+            await anyio.sleep(sleep_s)
+            elapsed += sleep_s
+            sleep_s = min(sleep_s * 1.6, 1.0)
+
+            op_resp = await client.get(
+                op_url,
+                headers=await _headers_json(settings, request),
+            )
+            if op_resp.status_code >= 400:
+                msg = op_resp.text
+                logger.error(
+                    "vertex session op poll failed: status=%s body=%s",
+                    op_resp.status_code,
+                    (msg[:2000] + "…") if len(msg) > 2000 else msg,
+                )
+                raise HTTPException(
+                    status_code=502,
+                    detail=f"Failed to poll session operation upstream ({op_resp.status_code}): {msg}",
+                )
+
+            op2 = op_resp.json() if op_resp.content else {}
+            if isinstance(op2, dict) and op2.get("done") is True:
+                extracted = await try_extract_session(op2)
+                if extracted:
+                    return extracted
+                err = op2.get("error")
+                if err:
+                    raise HTTPException(status_code=502, detail=f"Session creation failed upstream: {err}")
+                raise HTTPException(status_code=502, detail="Session creation operation completed without a session")
+
+        raise HTTPException(status_code=504, detail="Timed out waiting for session creation")
